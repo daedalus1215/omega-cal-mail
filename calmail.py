@@ -453,7 +453,7 @@ def handle(pm, m, pipelines: dict, state: State) -> None:
         sender = (f"{msg.sender.name} <{msg.sender.address}>"
                   if msg.sender.name else msg.sender.address)
         log(f"processing {msg.id[:12]} ({pipe['tag']}) from {sender}: "
-            f"{text[:120]!r}")
+            f"{text[:300]!r}")
         pre = pipe.get("precheck")
         if pre:
             err = pre(text)
