@@ -1,24 +1,30 @@
 # omega-cal-mail
 
-**calmail** turns Proton Mail subject lines into calendar events, hands-free.
+**calmail** turns Proton Mail subject lines into AI actions, hands-free.
 
-Email yourself a subject starting with `cal:` from your phone and the event
-lands in your shared omega calendar — no terminal, no paste, no box login.
-A small daemon watches your Proton inbox, hands each request to a headless
-AI session (`omp` + the `omega-cal` skill) that does all the
-natural-language parsing, writes the event through the omega calendar API,
-and replies to the sender with a one-line confirmation.
+Email yourself a subject from your phone and it lands in the right
+pipeline — no terminal, no paste, no box login. A small daemon watches
+your Proton inbox and hands each request to a headless AI session (`omp`
++ the matching skill): `cal:` requests go to the `omega-cal` skill,
+which parses natural language and writes events through the omega
+calendar API; `wiki:` requests go to the `wiki-ingest` skill, which
+downloads the linked media, transcribes audio via the Thoth service,
+and ingests it into your LLM wiki. Every pipeline replies to the sender
+with a one-line confirmation.
 
 ```
-you (phone) --"cal: tues 7:20am pickup cc"--> Proton inbox
-                                                 |
-                    calmail (systemd user service)
-                                                 |
-                     headless `omp -p` session + omega-cal skill
-                                                 |
-                     event in the omega shared calendar
-                                                 |
-          reply email to the sender: "✅ Pick up cc Tue 7:20–8:20am (#6003)"
+you (phone) --"cal: tues 7:20am pickup cc"-----\
+              --"wiki:conspiracy <link>"-------+--> Proton inbox
+                                                |
+                   calmail (systemd user service)
+                                                |
+           prefix match -> headless `omp -p` session:
+           "cal:"   -> omega-cal skill -> event in the shared calendar
+           "wiki:"  -> wiki-ingest skill -> download, Thoth transcript,
+                                             wiki pages + git commit
+                                                |
+  reply email: "✅ Pick up cc Tue 7:20–8:20am (#6003)"
+  reply email: "✅ conspiracy/<project>: ingested (transcript 12 min, 4 pages)"
 ```
 
 ## How it works
@@ -29,14 +35,24 @@ you (phone) --"cal: tues 7:20am pickup cc"--> Proton inbox
   (the feed can go healthy yet silent), repeated failures degrade to pure
   inbox polling, and every API request is capped at 30 s so a stalled
   connection cannot freeze the loop.
-- A message is a calendar request when its **subject** starts with the
-  prefix (`cal:`, case-insensitive). The text after the prefix is the
-  request; a non-empty body is appended to it (HTML is stripped to text).
-- The combined text is fed to a headless `omp -p` session that has the
-  `omega-cal` skill installed. The skill owns all parsing — terse one-offs,
-  weekly blocks, "exact same", am/pm inference, move/cancel — and talks to
-  the omega API with the bot account it is configured with. Production is
+- A message is a request when its **subject** starts with a pipeline
+  prefix (case-insensitive): `cal:` (calendar; overridable via
+  `CAL_PREFIX`) or `wiki:` (wiki ingest). The text after the prefix is
+  the request; a non-empty body is appended to it (HTML is stripped to
+  text).
+- `cal:` requests go to a headless `omp -p` session with the
+  `omega-cal` skill, which owns all parsing — terse one-offs, weekly
+  blocks, "exact same", am/pm inference, move/cancel — and talks to the
+  omega API with the bot account it is configured with. Production is
   the default unless the request names `dev`.
+- `wiki:<name> <link>` requests go to a headless `omp -p` session with
+  the `wiki-ingest` skill (45-minute budget, file tools): it resolves
+  the `wiki-<name>` vault, downloads linked video/audio with yt-dlp,
+  transcribes it with the Thoth service (uploads are chunked — Thoth
+  silently truncates files over ~4.5 MB), files the transcript, updates
+  the wiki pages per that wiki's own conventions, and `git commit`s the
+  vault (no push). Unknown wiki names are rejected up front by a cheap
+  precheck, before any AI run.
 - The final line of the session becomes a **threaded reply to the sender**,
   so you (or whoever forwarded the request) get the ✅/❌ confirmation.
 - Processed message ids are remembered in `state.json`; a catch-up scan at
@@ -51,6 +67,11 @@ you (phone) --"cal: tues 7:20am pickup cc"--> Proton inbox
 - The `omega-cal` skill installed for omp (`~/.agents/skills/omega-cal/`),
   including its omega API bot credentials
   (`~/.config/omega/assistant.env`)
+- For the `wiki:` pipeline: the `wiki-ingest` skill
+  (`~/.agents/skills/wiki-ingest/`), `yt-dlp` + `ffmpeg`, the wiki vaults
+  (default `~/Nextcloud/nebechaunezzer/wiki-*`; override with
+  `CALMAIL_WIKI_ROOT`), and the Thoth transcription service at
+  `https://172.16.0.61:8443`
 
 ## Setup (one-time, ~5 min)
 
@@ -89,6 +110,7 @@ yourself):
 | `cal: move dentist to 2pm` | move an existing event |
 | `cal: cancel dentist` | cancel an existing event |
 | `cal: what's on tues` | list (replied inline) |
+| `wiki:conspiracy <link>` | ingest the link (video/article) into the named wiki; optional note in the body |
 
 Weekly block body format (handled by the skill):
 
@@ -105,6 +127,17 @@ or for a block a summary line
 
 Optional polish: an iOS Shortcut / Android quick tile that pre-fills a mail
 to yourself with subject `cal: ` makes it a two-tap action.
+
+Wiki ingest mail (the body note is optional — it may name the project or
+a focus):
+
+```
+subject: wiki:conspiracy https://x.com/someuser/status/1234...
+body:    phone backdoors project, focus on the modem claims
+```
+
+You get a threaded reply like
+`✅ conspiracy/phone-backdoors-israel: ingested <title> (transcript 12 min, 4 pages updated)`.
 
 ## Operations
 
@@ -140,14 +173,19 @@ app version from Proton's own page — Proton rejects stale versions with
   common causes: service not running, subject not starting with the
   prefix, or the mail sent to a different account than the one in `env`.
 
-## Testing the calendar side without mail
+## Testing without mail
 
 ```bash
+# calendar side (prefix-less SUBJECT is legacy calendar text; put "dev"
+# in the text to keep it off production)
 .venv/bin/python calmail.py process "dev wed 3pm smoke test"
+
+# wiki side — a full run (fetch + transcribe + ingest), no Proton involved
+.venv/bin/python calmail.py process "wiki:conspiracy https://example.com/video"
 ```
 
-runs only the headless-omp step for a synthetic message (put `dev` in the
-text to keep it off production) and prints the reply line.
+runs only the headless-omp step for a synthetic message (SUBJECT is the
+full subject including the prefix) and prints the reply line.
 
 ## Security notes
 
@@ -156,12 +194,14 @@ text to keep it off production) and prints the reply line.
   the live session in `session.pkl`. The session file is full-mailbox
   access — treat it accordingly (and note that deleting it locally does not
   revoke anything server-side).
-- Anyone who can mail your account can submit calendar requests. The
-  skill scopes the assistant to the shared calendar and treats mail text
-  as data; the headless session runs with a single tool, a 10-minute
-  cap, and an empty mode-700 scratch working directory (not your home
-  dir), so a successful prompt injection has no files to reach. Still:
-  treat mail content as untrusted input.
+- Anyone who can mail your account can submit requests to either
+  pipeline. Both sessions treat mail text as data, run `--auto-approve`
+  in an empty mode-700 scratch working directory (not your home dir),
+  and are capped in time: `cal:` gets one tool (bash) and 10 minutes;
+  `wiki:` gets bash + file tools and 45 minutes, and its intended writes
+  are confined to the named wiki vault — which is also the blast radius
+  of a successful prompt injection in the wiki pipeline. Keep the wiki
+  vaults under git so anything unexpected is diffable and revertible.
 - The daemon never reads or forwards mail that doesn't match the prefix;
   non-matching mail is left untouched (and unread).
 
