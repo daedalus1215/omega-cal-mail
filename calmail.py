@@ -378,7 +378,10 @@ def run_omp(text: str, sender: str, pipe: dict) -> str:
     timeout_s = int(pipe["timeout_s"])
     cmd = [
         omp_bin(), "-p", prompt,
-        "--no-session", "--allow-home",
+        # Keep the session (no --no-session) so `omp stats` tallies the
+        # time/tokens/cost of mail-triggered runs like local ones.
+        # --no-title skips the extra title-generation model call.
+        "--no-title", "--allow-home",
         "--auto-approve", f"--tools={pipe['tools']}",
         "--max-time", str(timeout_s - 40),
     ]
